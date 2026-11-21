@@ -3,6 +3,8 @@ import zipfile
 import pathlib
 import re
 
+import utils.transport
+import utils.session
 ROOT = pathlib.Path(r"D:\PersonalProject\valuation-app\data\estate-valora-comps")
 ZIP = pathlib.Path(r"D:\PersonalProject\valuation-app\Estate Valora .zip")
 
