@@ -72,14 +72,22 @@ function ThinkingBubble({
             "Mise à jour en cours…",
             "Encore un instant…",
           ]
-        : ["Je réfléchis…", "Je regarde le marché…", "Presque prêt…"]
+        : [
+            "Je prends note…",
+            "Encore une petite question…",
+            "Presque prêt…",
+          ]
       : amending
         ? [
             "Updating with your extra details…",
             "Re-checking…",
             "Almost there…",
           ]
-        : ["Thinking…", "Checking the market…", "Almost there…"];
+        : [
+            "Getting to know your home…",
+            "One quick question at a time…",
+            "Almost there…",
+          ];
 
   const [idx, setIdx] = useState(0);
   useEffect(() => {
@@ -269,6 +277,7 @@ export function ChatClient({
   async function postChat(args: {
     text: string;
     requestId: string;
+    onToken?: (chunk: string) => void;
   }): Promise<{
     ok: boolean;
     sessionId?: string;
@@ -276,6 +285,7 @@ export function ChatClient({
     at?: string;
     superseded?: boolean;
     error?: string;
+    streamed?: boolean;
   }> {
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -287,16 +297,90 @@ export function ChatClient({
         requestId: args.requestId,
       }),
     });
-    const data = await res.json().catch(() => ({}));
+
+    const contentType = res.headers.get("content-type") || "";
     if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
       return { ok: false, error: data.error || "Chat failed" };
     }
+
+    // Fast intake path returns JSON
+    if (!contentType.includes("text/event-stream")) {
+      const data = await res.json().catch(() => ({}));
+      return {
+        ok: true,
+        sessionId: data.sessionId,
+        reply: data.reply,
+        at: data.at,
+        superseded: Boolean(data.superseded),
+        streamed: false,
+      };
+    }
+
+    // Estimate / market: SSE token stream
+    if (!res.body) {
+      return { ok: false, error: "Empty stream" };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let reply = "";
+    let sessionOut: string | undefined;
+    let at: string | undefined;
+    let superseded = false;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+      for (const part of parts) {
+        const line = part
+          .split("\n")
+          .map((l) => l.trim())
+          .find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        const raw = line.replace(/^data:\s?/, "");
+        let event: {
+          type: string;
+          text?: string;
+          reply?: string;
+          sessionId?: string;
+          at?: string;
+          error?: string;
+        };
+        try {
+          event = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        if (event.type === "meta" && event.sessionId) {
+          sessionOut = event.sessionId;
+        } else if (event.type === "token" && event.text) {
+          reply += event.text;
+          args.onToken?.(event.text);
+        } else if (event.type === "done") {
+          reply = event.reply || reply;
+          sessionOut = event.sessionId || sessionOut;
+          at = event.at;
+        } else if (event.type === "superseded") {
+          superseded = true;
+          sessionOut = event.sessionId || sessionOut;
+        } else if (event.type === "error") {
+          return { ok: false, error: event.error || "Chat failed" };
+        }
+      }
+    }
+
     return {
       ok: true,
-      sessionId: data.sessionId,
-      reply: data.reply,
-      at: data.at,
-      superseded: Boolean(data.superseded),
+      sessionId: sessionOut,
+      reply,
+      at,
+      superseded,
+      streamed: true,
     };
   }
 
@@ -324,11 +408,45 @@ export function ChatClient({
       setAmending(true);
       queueMicrotask(() => inputRef.current?.focus());
 
+      const assistantId = uid();
+      let startedStream = false;
+
       try {
-        const data = await postChat({ text: combined, requestId });
+        const data = await postChat({
+          text: combined,
+          requestId,
+          onToken: (chunk) => {
+            if (requestIdRef.current !== requestId) return;
+            if (!startedStream) {
+              startedStream = true;
+              setSending(false);
+              setMessages((m) => [
+                ...m,
+                {
+                  id: assistantId,
+                  role: "assistant",
+                  text: chunk,
+                  at: new Date().toISOString(),
+                },
+              ]);
+            } else {
+              setMessages((m) =>
+                m.map((msg) =>
+                  msg.id === assistantId
+                    ? { ...msg, text: msg.text + chunk }
+                    : msg
+                )
+              );
+            }
+          },
+        });
         if (requestIdRef.current !== requestId) return;
         if (!data.ok) throw new Error(data.error || "Chat failed");
-        if (data.superseded) return;
+        if (data.superseded) {
+          setSending(false);
+          setAmending(false);
+          return;
+        }
         if (data.sessionId) {
           sessionIdRef.current = data.sessionId;
           setSessionId(data.sessionId);
@@ -339,15 +457,29 @@ export function ChatClient({
           }
         }
         if (data.reply) {
-          setMessages((m) => [
-            ...m,
-            {
-              id: uid(),
-              role: "assistant",
-              text: data.reply!,
-              at: data.at || new Date().toISOString(),
-            },
-          ]);
+          if (startedStream) {
+            setMessages((m) =>
+              m.map((msg) =>
+                msg.id === assistantId
+                  ? {
+                      ...msg,
+                      text: data.reply!,
+                      at: data.at || msg.at,
+                    }
+                  : msg
+              )
+            );
+          } else {
+            setMessages((m) => [
+              ...m,
+              {
+                id: assistantId,
+                role: "assistant",
+                text: data.reply!,
+                at: data.at || new Date().toISOString(),
+              },
+            ]);
+          }
         }
         pendingUserIdRef.current = null;
         setSending(false);
@@ -379,11 +511,45 @@ export function ChatClient({
     requestIdRef.current = requestId;
     queueMicrotask(() => inputRef.current?.focus());
 
+    const assistantId = uid();
+    let startedStream = false;
+
     try {
-      const data = await postChat({ text, requestId });
+      const data = await postChat({
+        text,
+        requestId,
+        onToken: (chunk) => {
+          if (requestIdRef.current !== requestId) return;
+          if (!startedStream) {
+            startedStream = true;
+            setSending(false);
+            setMessages((m) => [
+              ...m,
+              {
+                id: assistantId,
+                role: "assistant",
+                text: chunk,
+                at: new Date().toISOString(),
+              },
+            ]);
+          } else {
+            setMessages((m) =>
+              m.map((msg) =>
+                msg.id === assistantId
+                  ? { ...msg, text: msg.text + chunk }
+                  : msg
+              )
+            );
+          }
+        },
+      });
       if (requestIdRef.current !== requestId) return;
       if (!data.ok) throw new Error(data.error || "Chat failed");
-      if (data.superseded) return;
+      if (data.superseded) {
+        setSending(false);
+        setAmending(false);
+        return;
+      }
       if (data.sessionId) {
         sessionIdRef.current = data.sessionId;
         setSessionId(data.sessionId);
@@ -394,15 +560,25 @@ export function ChatClient({
         }
       }
       if (data.reply) {
-        setMessages((m) => [
-          ...m,
-          {
-            id: uid(),
-            role: "assistant",
-            text: data.reply!,
-            at: data.at || new Date().toISOString(),
-          },
-        ]);
+        if (startedStream) {
+          setMessages((m) =>
+            m.map((msg) =>
+              msg.id === assistantId
+                ? { ...msg, text: data.reply!, at: data.at || msg.at }
+                : msg
+            )
+          );
+        } else {
+          setMessages((m) => [
+            ...m,
+            {
+              id: assistantId,
+              role: "assistant",
+              text: data.reply!,
+              at: data.at || new Date().toISOString(),
+            },
+          ]);
+        }
       }
       pendingUserIdRef.current = null;
       setSending(false);

@@ -13,18 +13,29 @@ import {
   resolveChatModel,
 } from "@/lib/rag/web-search";
 import { sanitizeChatReply } from "@/lib/rag/sanitize-reply";
-import { extractAnswersFromMessage } from "@/lib/conversation/extract-answers";
+import {
+  extractAnswersFromMessage,
+  heuristicExtract,
+} from "@/lib/conversation/extract-answers";
 import {
   buildChatIntakeState,
+  detectEstimateRefreshRequest,
   detectSellEstimateIntent,
   getChatExtractableSteps,
   heuristicChatAddress,
+  heuristicChatIntakeExtras,
+  type ChatIntakeState,
 } from "@/lib/rag/chat-intake";
+import { createChatSseStream } from "@/lib/rag/chat-stream";
 
 /** Keep enough turns so follow-ups ("that area", "compare to…") still resolve. */
 const MAX_HISTORY = 24;
 /** Cap each turn so the web_search prompt stays within context. */
 const MAX_TURN_CHARS = 1200;
+
+/** Fast model for intake Q&A (no web). */
+const INTAKE_MODEL =
+  process.env.OPENAI_CHAT_INTAKE_MODEL || "gpt-4o-mini";
 
 function now() {
   return new Date().toISOString();
@@ -38,6 +49,99 @@ type ChatSource = {
   source_file: string;
   kind?: "comp" | "web";
 };
+
+type HistoryTurn = { role: "user" | "assistant"; content: string };
+
+function buildHistory(transcript: TranscriptMessage[]): HistoryTurn[] {
+  return transcript
+    .filter((m) => m.from === "user" || m.from === "ai")
+    .slice(-MAX_HISTORY)
+    .map((m) => {
+      const raw = (m.text || "").trim();
+      const content =
+        raw.length > MAX_TURN_CHARS
+          ? `${raw.slice(0, MAX_TURN_CHARS)}…`
+          : raw;
+      return {
+        role: (m.from === "user" ? "user" : "assistant") as
+          | "user"
+          | "assistant",
+        content,
+      };
+    })
+    .filter((m) => m.content.length > 0);
+}
+
+async function persistTurn(args: {
+  supabase: ReturnType<typeof createAdminClient>;
+  sessionId: string;
+  requestId: string;
+  transcript: TranscriptMessage[];
+  userMsg: TranscriptMessage;
+  aiMsg: TranscriptMessage;
+  mergedAnswers: Answers;
+  locale: "en" | "fr";
+  sources: ChatSource[];
+  via: string;
+  intake: ChatIntakeState;
+}): Promise<"ok" | "superseded"> {
+  const { data: latest } = await args.supabase
+    .from("conversations")
+    .select("answers, transcript")
+    .eq("id", args.sessionId)
+    .maybeSingle();
+  const latestAnswers = (latest?.answers as Answers) || {};
+  if (
+    latestAnswers.chatRequestId &&
+    latestAnswers.chatRequestId !== args.requestId
+  ) {
+    return "superseded";
+  }
+
+  const baseTranscript = Array.isArray(latest?.transcript)
+    ? (latest!.transcript as TranscriptMessage[])
+    : args.transcript;
+
+  const nextAnswers: Answers = {
+    ...args.mergedAnswers,
+    locale: args.locale,
+    inputMode: "chat",
+    chatRequestId: args.requestId,
+    lastSources: JSON.stringify(args.sources),
+    lastVia: args.via,
+    enoughForEstimate: args.intake.readyForFinalEstimate ? "1" : "0",
+    readyForFinalEstimate: args.intake.readyForFinalEstimate ? "1" : "0",
+  };
+
+  if (
+    args.intake.intakeMode &&
+    args.intake.readyForFinalEstimate &&
+    (args.via === "stream_comps" ||
+      args.via === "web_search" ||
+      /\$[\d,]/.test(args.aiMsg.text))
+  ) {
+    nextAnswers._estimateGiven = "1";
+  }
+  if (
+    args.intake.intakeMode &&
+    args.intake.showDisclaimer &&
+    args.via === "intake_fast"
+  ) {
+    nextAnswers._chatDisclaimerShown = "1";
+  }
+
+  await args.supabase
+    .from("conversations")
+    .update({
+      transcript: [...baseTranscript, args.userMsg, args.aiMsg],
+      answers: nextAnswers,
+      lead_type: "chat",
+      locale: args.locale,
+    })
+    .eq("id", args.sessionId);
+
+  return "ok";
+}
 
 export async function POST(req: Request) {
   try {
@@ -129,7 +233,6 @@ export async function POST(req: Request) {
       ...((session.answers as Answers) || {}),
     };
 
-    // Claim this turn so a superseded amend does not overwrite transcript later
     await supabase
       .from("conversations")
       .update({
@@ -142,42 +245,41 @@ export async function POST(req: Request) {
       })
       .eq("id", sessionId);
 
-    const history = transcript
-      .filter((m) => m.from === "user" || m.from === "ai")
-      .slice(-MAX_HISTORY)
-      .map((m) => {
-        const raw = (m.text || "").trim();
-        const content =
-          raw.length > MAX_TURN_CHARS
-            ? `${raw.slice(0, MAX_TURN_CHARS)}…`
-            : raw;
-        return {
-          role: (m.from === "user" ? "user" : "assistant") as
-            | "user"
-            | "assistant",
-          content,
-        };
-      })
-      .filter((m) => m.content.length > 0);
+    const history = buildHistory(transcript);
 
-    // Extract seller slots into answers (reuse valuation extractor)
     let mergedAnswers: Answers = { ...prevAnswers };
     const openSteps = getChatExtractableSteps(mergedAnswers);
+
+    // Fast extract: heuristics first; LLM only when needed
     if (openSteps.length > 0) {
-      try {
-        const { extracted } = await extractAnswersFromMessage({
-          message,
-          locale,
-          openSteps,
-          alreadyAnswered: mergedAnswers,
-        });
-        mergedAnswers = { ...mergedAnswers, ...extracted };
-      } catch (err) {
-        console.warn("[chat] slot extract failed:", err);
+      const heuristic = heuristicExtract(message, openSteps, mergedAnswers);
+      mergedAnswers = { ...mergedAnswers, ...heuristic };
+      const stillOpen = openSteps.filter((s) => !mergedAnswers[s.id]);
+      const wordCount = message.trim().split(/\s+/).filter(Boolean).length;
+      const needsLlm =
+        stillOpen.length > 0 &&
+        (wordCount > 8 ||
+          /[,;]| and | et | with | avec |\d+\s*(bed|bath|chambre)/i.test(
+            message
+          ));
+      if (needsLlm) {
+        try {
+          const { extracted } = await extractAnswersFromMessage({
+            message,
+            locale,
+            openSteps: stillOpen,
+            alreadyAnswered: mergedAnswers,
+          });
+          mergedAnswers = { ...mergedAnswers, ...extracted };
+        } catch (err) {
+          console.warn("[chat] slot extract failed:", err);
+        }
       }
     }
     const addrBits = heuristicChatAddress(message, mergedAnswers);
     mergedAnswers = { ...mergedAnswers, ...addrBits };
+    const extraBits = heuristicChatIntakeExtras(message, mergedAnswers);
+    mergedAnswers = { ...mergedAnswers, ...extraBits };
 
     const intakeMode = detectSellEstimateIntent({
       message,
@@ -200,7 +302,108 @@ export async function POST(req: Request) {
       at: now(),
     };
 
-    // RAG query: prefer address + known facts for comps when in intake
+    const openai = createOpenAIClient();
+    const chatModel = resolveChatModel();
+
+    const wantsEstimateRefresh = detectEstimateRefreshRequest(message, locale);
+    const streamFinalEstimate =
+      intakeMode &&
+      intake.readyForFinalEstimate &&
+      (!intake.estimateAlreadyGiven || wantsEstimateRefresh);
+
+    const useFastIntake = intakeMode && !streamFinalEstimate;
+
+    // ——— FAST INTAKE: no web, no RAG, Eva-style Q&A ———
+    if (useFastIntake) {
+      let reply = "";
+      let via: "intake_fast" | "failed" = "failed";
+      const noDollars =
+        !intake.readyForFinalEstimate || intake.estimateAlreadyGiven;
+      try {
+        const completion = await openai.chat.completions.create({
+          model: INTAKE_MODEL,
+          temperature: 0.58,
+          max_tokens: 380,
+          messages: [
+            { role: "system", content: buildChatSystemPrompt(locale, intake) },
+            {
+              role: "system",
+              content: `Intake state (authoritative):\n${intake.stateBlock}\n\nReply in warm Eva-style voice. ${
+                noDollars
+                  ? "NO dollar amounts or listing prices. Paraphrase the suggested question with helpful detail; one main question. Light humour OK every few turns."
+                  : "Do NOT repeat a prior ballpark unless the user asked to update. Warm short reply only."
+              }`,
+            },
+            ...history,
+            { role: "user", content: message },
+          ],
+        });
+        reply =
+          completion.choices[0]?.message?.content?.trim() ||
+          (locale === "fr"
+            ? "Parfait — on continue. Pouvez-vous me donner un peu plus de détails?"
+            : "Perfect — let's keep going. Could you share a bit more detail?");
+        via = "intake_fast";
+      } catch (err) {
+        console.error("[chat] intake_fast failed:", err);
+        reply =
+          locale === "fr"
+            ? "Je n'ai pas pu répondre pour le moment. Réessayez?"
+            : "I couldn't reply just now. Try again?";
+      }
+
+      reply = sanitizeChatReply(reply, { stripCadRanges: noDollars });
+      const aiMsg: TranscriptMessage = {
+        from: "ai",
+        text: reply,
+        at: now(),
+      };
+
+      const persist = await persistTurn({
+        supabase,
+        sessionId,
+        requestId,
+        transcript,
+        userMsg,
+        aiMsg,
+        mergedAnswers,
+        locale,
+        sources: [],
+        via,
+        intake,
+      });
+
+      if (persist === "superseded") {
+        return NextResponse.json({
+          ok: true,
+          sessionId,
+          superseded: true,
+          requestId,
+        });
+      }
+
+      return NextResponse.json({
+        ok: true,
+        sessionId,
+        reply,
+        sources: [],
+        via,
+        model: INTAKE_MODEL,
+        at: aiMsg.at,
+        requestId,
+        streamed: false,
+        intake: {
+          mode: true,
+          enoughForEstimate: intake.readyForFinalEstimate,
+          readyForFinalEstimate: intake.readyForFinalEstimate,
+          missing: intake.missingIds.slice(0, 8),
+          phase: intake.phase,
+        },
+      });
+    }
+
+    // ——— FINAL SELLER ESTIMATE or MARKET: stream tokens (web + comps first) ———
+    const mode = streamFinalEstimate ? "estimate" : "market";
     const ragQuery =
       intakeMode && mergedAnswers.streetAddress
         ? [
@@ -216,151 +419,150 @@ export async function POST(req: Request) {
             .join(" ")
         : message;
 
-    let chunks: Awaited<ReturnType<typeof retrieveChunks>> = [];
-    try {
-      chunks = await retrieveChunks(ragQuery, { matchCount: 8 });
-    } catch (err) {
-      console.warn("[chat] RAG retrieve failed (continuing with web):", err);
-    }
-    const compsContext = formatRetrievedContext(chunks);
-    const compSources: ChatSource[] = uniqueSources(chunks).map((s) => ({
-      ...s,
-      kind: "comp" as const,
-    }));
+    return createChatSseStream(async (send) => {
+      send({
+        type: "meta",
+        sessionId: sessionId!,
+        requestId,
+        enoughForEstimate: intake.readyForFinalEstimate,
+        readyForFinalEstimate: intake.readyForFinalEstimate,
+        mode,
+        phase: intake.phase,
+      });
 
-    // Option 2: Responses API + web_search
-    const web = await answerWithWebSearch({
-      message,
-      locale,
-      compsContext,
-      history,
-      intake,
-    });
-
-    let reply = web.text;
-    let via: "web_search" | "comps_only" | "failed" = "failed";
-    const sources: ChatSource[] = [...compSources];
-
-    if (web.via === "web_search" && web.text) {
-      via = "web_search";
-      for (const url of web.sources) {
-        let title = url;
-        try {
-          title = new URL(url).hostname.replace(/^www\./, "");
-        } catch {
-          /* keep url */
-        }
-        sources.push({
-          title,
-          region: null,
-          status: null,
-          property_type: null,
-          source_file: url,
-          kind: "web",
-        });
-      }
-    } else {
-      // Fallback: chat completions on comps only (no browse)
+      let chunks: Awaited<ReturnType<typeof retrieveChunks>> = [];
       try {
-        const openai = createOpenAIClient();
-        const model = resolveChatModel();
-        const completion = await openai.chat.completions.create({
-          model,
-          temperature: 0.3,
+        chunks = await retrieveChunks(ragQuery, { matchCount: 8 });
+      } catch (err) {
+        console.warn("[chat] RAG retrieve failed:", err);
+      }
+      const compsContext = formatRetrievedContext(chunks);
+      const sources: ChatSource[] = uniqueSources(chunks).map((s) => ({
+        ...s,
+        kind: "comp" as const,
+      }));
+
+      const web = await answerWithWebSearch({
+        message,
+        locale,
+        compsContext,
+        history,
+        intake,
+      });
+
+      let via = "failed";
+      let webContext = "";
+      if (web.via === "web_search" && web.text) {
+        via = "web_search";
+        webContext = web.text;
+        for (const url of web.sources) {
+          let title = url;
+          try {
+            title = new URL(url).hostname.replace(/^www\./, "");
+          } catch {
+            /* */
+          }
+          sources.push({
+            title,
+            region: null,
+            status: null,
+            property_type: null,
+            source_file: url,
+            kind: "web",
+          });
+        }
+      }
+
+      let full = "";
+      try {
+        const stream = await openai.chat.completions.create({
+          model: chatModel,
+          temperature: 0.4,
+          stream: true,
           messages: [
             { role: "system", content: buildChatSystemPrompt(locale, intake) },
             {
               role: "system",
-              content: `Reference material (use silently if helpful; never say it was missing):\n\n${compsContext}\n\nIntake state:\n${intake.stateBlock}`,
+              content: `Intake state:\n${intake.stateBlock}
+
+Internal comps (use silently):\n${compsContext}
+
+${
+  webContext
+    ? `Web research notes (use silently; never name sites; rewrite warmly in your own words):\n${webContext}`
+    : "No live web brief — use comps + known facts; say if uncertain."
+}
+
+${
+  streamFinalEstimate
+    ? "This is the ONE final seller ballpark turn: give a single warm **bold** CAD range, no new intake questions, no listing ask prices. Mention Ashkan can refine."
+    : "Stream a warm Eva-style reply."
+}`,
             },
             ...history,
             { role: "user", content: message },
           ],
         });
-        reply =
-          completion.choices[0]?.message?.content?.trim() ||
-          (locale === "fr"
-            ? "Je n'ai pas pu générer de réponse pour le moment."
-            : "I couldn't generate a reply right now.");
-        via = "comps_only";
+
+        for await (const part of stream) {
+          const delta = part.choices[0]?.delta?.content;
+          if (!delta) continue;
+          full += delta;
+          send({ type: "token", text: delta });
+        }
+        if (!via || via === "failed") via = "stream_comps";
       } catch (err) {
-        console.error("[chat] comps-only fallback failed:", err);
-        reply =
-          locale === "fr"
-            ? "Je n'ai pas pu générer de réponse pour le moment (crédits API ou erreur modèle)."
-            : "I couldn't generate a reply right now (API credits or model error).";
-        via = "failed";
+        console.error("[chat] stream completion failed:", err);
+        if (webContext) {
+          full = sanitizeChatReply(webContext);
+          send({ type: "token", text: full });
+          via = "web_search";
+        } else {
+          full =
+            locale === "fr"
+              ? "Je n'ai pas pu générer de réponse pour le moment."
+              : "I couldn't generate a reply right now.";
+          send({ type: "token", text: full });
+          via = "failed";
+        }
       }
-    }
 
-    reply = sanitizeChatReply(reply);
-
-    const aiMsg: TranscriptMessage = {
-      from: "ai",
-      text: reply,
-      at: now(),
-    };
-
-    // If the user amended while we were thinking, a newer request claimed the session
-    const { data: latest } = await supabase
-      .from("conversations")
-      .select("answers, transcript")
-      .eq("id", sessionId)
-      .maybeSingle();
-    const latestAnswers = (latest?.answers as Answers) || {};
-    if (
-      latestAnswers.chatRequestId &&
-      latestAnswers.chatRequestId !== requestId
-    ) {
-      return NextResponse.json({
-        ok: true,
-        sessionId,
-        superseded: true,
-        requestId,
+      const reply = sanitizeChatReply(full, {
+        stripCadRanges:
+          intake.intakeMode &&
+          !streamFinalEstimate &&
+          !wantsEstimateRefresh,
       });
-    }
+      const at = now();
+      const aiMsg: TranscriptMessage = { from: "ai", text: reply, at };
 
-    const baseTranscript = Array.isArray(latest?.transcript)
-      ? (latest!.transcript as TranscriptMessage[])
-      : transcript;
-
-    const nextTranscript = [...baseTranscript, userMsg, aiMsg];
-    const nextAnswers: Answers = {
-      ...mergedAnswers,
-      locale,
-      inputMode: "chat",
-      chatRequestId: requestId,
-      lastSources: JSON.stringify(sources),
-      lastVia: via,
-      enoughForEstimate: intake.enoughForEstimate ? "1" : "0",
-    };
-
-    await supabase
-      .from("conversations")
-      .update({
-        transcript: nextTranscript,
-        answers: nextAnswers,
-        lead_type: "chat",
+      const persist = await persistTurn({
+        supabase,
+        sessionId: sessionId!,
+        requestId,
+        transcript,
+        userMsg,
+        aiMsg,
+        mergedAnswers,
         locale,
-      })
-      .eq("id", sessionId);
+        sources,
+        via,
+        intake,
+      });
 
-    // Client feedback: do not show references/sources in the chat UI.
-    // Keep lastSources in answers for admin/debug only.
-    return NextResponse.json({
-      ok: true,
-      sessionId,
-      reply,
-      sources: [],
-      via,
-      model: resolveChatModel(),
-      at: aiMsg.at,
-      requestId,
-      intake: {
-        mode: intake.intakeMode,
-        enoughForEstimate: intake.enoughForEstimate,
-        missing: intake.missingIds.slice(0, 6),
-      },
+      if (persist === "superseded") {
+        send({ type: "superseded", requestId, sessionId: sessionId! });
+        return;
+      }
+
+      send({
+        type: "done",
+        reply,
+        via,
+        at,
+        requestId,
+        sessionId: sessionId!,
+      });
     });
   } catch (err) {
     console.error("POST /api/chat failed:", err);

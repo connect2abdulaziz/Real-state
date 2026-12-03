@@ -11,7 +11,18 @@ const SITE_NAME =
 const SITE_DOMAIN =
   String.raw`(?:https?:\/\/)?(?:www\.)?(?:equipeaj\.ca|openhouseqc\.com|housingportal\.ca|honestdoor\.com|centris\.ca|realtor\.ca|apciq\.ca|jlr\.ca|duproprio\.com|zillow\.com|kijiji\.ca|housesigma\.com|statcan\.gc\.ca|cmhc-schl\.gc\.ca)(?:\/[^\s)\]>]*)?`;
 
-export function sanitizeChatReply(text: string): string {
+export type SanitizeChatReplyOptions = {
+  /** Remove CAD ballpark lines when intake isn't finished yet. */
+  stripCadRanges?: boolean;
+};
+
+const CAD_RANGE_LINE =
+  /(?:^|\n)[^\n]*(?:\$\s*[\d,]+(?:\s*(?:k|K|000))?|\*\*\s*\$)[^\n]*(?:CAD|cad)?[^\n]*/g;
+
+export function sanitizeChatReply(
+  text: string,
+  options?: SanitizeChatReplyOptions
+): string {
   let t = text.replace(/\r\n/g, "\n").trim();
   if (!t) return t;
 
@@ -167,5 +178,15 @@ export function sanitizeChatReply(text: string): string {
   t = t.replace(/[ \t]{2,}/g, " ");
   t = t.replace(/\n[ \t]+/g, "\n");
   t = t.replace(/\n{3,}/g, "\n\n").trim();
+
+  if (options?.stripCadRanges) {
+    t = t.replace(CAD_RANGE_LINE, "");
+    t = t.replace(
+      /\*\*\$[\d,$\s–—-]+\*\*/g,
+      ""
+    );
+    t = t.replace(/\n{3,}/g, "\n\n").trim();
+  }
+
   return t;
 }
