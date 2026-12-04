@@ -180,9 +180,14 @@ export function sanitizeChatReply(
   t = t.replace(/\n{3,}/g, "\n\n").trim();
 
   if (options?.stripCadRanges) {
-    t = t.replace(CAD_RANGE_LINE, "");
+    // Bold indicative ranges (final estimates), not "$700,000" examples in intake questions.
+    t = t.replace(/\*\*\$[\d,$\s–—-]+(?:\s*(?:CAD|cad))?\*\*/g, "");
     t = t.replace(
-      /\*\*\$[\d,$\s–—-]+\*\*/g,
+      /\bCAD\s*\$?\s*[\d,]+(?:\s*(?:k|K))?\s*[–—-]\s*\$?\s*[\d,]+(?:\s*(?:k|K))?\b/gi,
+      ""
+    );
+    t = t.replace(
+      /(?:^|\n)[^\n]*(?:\b(?:ballpark|indicative\s+(?:market\s+)?(?:value|range|estimate)|market\s+range|worth\s+(?:around|about)|typically\s+(?:sells|worth)|est(?:imated|imate)\s+(?:value|at)|in\s+the\s+range\s+of)[^\n]*\$\s*[\d,]+[^\n]*)/gim,
       ""
     );
     t = t.replace(/\n{3,}/g, "\n\n").trim();

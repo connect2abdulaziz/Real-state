@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { createOpenAIClient } from "@/lib/openai/client";
+import { withOptionalTemperature } from "@/lib/openai/completion-params";
 import type { Answers, ConversationStep, StepType } from "@/lib/types";
 import type { Locale } from "@/lib/i18n/copy";
 
@@ -429,6 +430,12 @@ export function heuristicExtract(
     setIfOpen(out, already, byId, "hasValueIdea", "No");
   }
 
+  for (const step of openSteps) {
+    if (step.type !== "yesno") continue;
+    const yn = normalizeYesNo(message.trim());
+    if (yn) setIfOpen(out, already, byId, step.id, yn);
+  }
+
   return out;
 }
 
@@ -509,7 +516,7 @@ export async function extractAnswersFromMessage(args: {
 
     const completion = await openai.chat.completions.create({
       model: EXTRACTION_MODEL,
-      temperature: 0,
+      ...withOptionalTemperature(EXTRACTION_MODEL, 0),
       response_format: { type: "json_object" },
       messages: [
         {

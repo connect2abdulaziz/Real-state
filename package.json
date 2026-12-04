@@ -10,7 +10,8 @@
     "ingest:comps": "tsx --env-file=.env.local scripts/ingest-comps.ts",
     "extract:comps": "python scripts/extract-comps-zip.py",
     "smoke:rag": "tsx scripts/smoke-rag-local.ts",
-    "smoke:chat": "tsx --env-file=.env.local scripts/smoke-chat.ts"
+    "smoke:chat": "tsx --env-file=.env.local scripts/smoke-chat.ts",
+    "smoke:flows": "tsx --env-file=.env.local scripts/smoke-all-chat-flows.ts"
   },
   "dependencies": {
     "@gsap/react": "^2.1.2",

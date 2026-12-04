@@ -10,7 +10,12 @@ export type ChatSseEvent =
       enoughForEstimate: boolean;
       readyForFinalEstimate?: boolean;
       phase?: string;
-      mode: "intake" | "estimate" | "market";
+      mode:
+        | "intake"
+        | "estimate"
+        | "market"
+        | "buyer_property"
+        | "buyer_search";
     }
   | { type: "token"; text: string }
   | {
@@ -20,6 +25,7 @@ export type ChatSseEvent =
       at: string;
       requestId: string;
       sessionId: string;
+      chatMode?: string;
     }
   | { type: "superseded"; requestId: string; sessionId: string }
   | { type: "error"; error: string };

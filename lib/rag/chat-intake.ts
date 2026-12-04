@@ -6,9 +6,11 @@
 import type { Answers } from "@/lib/types";
 import { STEPS } from "@/lib/valuation/steps";
 import {
+  heuristicExtract,
   toExtractableStep,
   type ExtractableStep,
 } from "@/lib/conversation/extract-answers";
+import { sanitizeChatReply } from "@/lib/rag/sanitize-reply";
 
 /** Seller-relevant fields we track in chat answers. */
 export const CHAT_SELLER_SLOT_IDS = [
@@ -108,61 +110,39 @@ const SLOT_LABELS_FR: Record<string, string> = {
 };
 
 const NEXT_ASK_EN: Record<string, string> = {
-  streetAddress:
-    "What’s the full address — street number, street name, and city or neighbourhood? (A postal code alone works too for now.) I’ll use it to personalize your estimate.",
-  city: "Which city or neighbourhood is that in? (If it’s already in the address, just confirm.)",
-  propertyType:
-    "What type of home is it? For example: detached single-family, bungalow, cottage, condo, townhouse, duplex, or triplex — whatever fits best.",
-  bedrooms:
-    "How many bedrooms does it have? (Include any basement bedroom if it’s legal / finished.)",
-  fullBathrooms:
-    "How many bathrooms — full and half / powder rooms? (Example: “2 full + 1 powder” works great.)",
-  chatSellMotivation:
-    "Quick one on timing — what’s the main reason for the estimate today? Thinking of selling soon, refinancing, or mostly curiosity?",
-  yearBuilt:
-    "About what year was it built? Ballpark is fine — we’re not digging through the national archives! 😂",
-  condition:
-    "How would you describe the overall condition — excellent, good, fair, or needs work? Any recent big updates (kitchen, roof, windows) help too.",
-  hasRenovations:
-    "Any major renovations in the last few years — kitchen, baths, basement, roof, windows, or similar?",
-  garageType:
-    "Parking: is there a garage (none, single, double, or attached)? A driveway-only setup is useful too.",
-  hasPool: "Does the property have a swimming pool — yes or no?",
+  streetAddress: "What’s the full street address and city?",
+  city: "Which city or neighbourhood is that?",
+  propertyType: "What type of home is it (single-family, condo, duplex, etc.)?",
+  bedrooms: "How many bedrooms?",
+  fullBathrooms: "How many bathrooms (full and half)?",
+  chatSellMotivation: "Main reason for the estimate — selling soon, refinancing, or curiosity?",
+  yearBuilt: "About what year was it built?",
+  condition: "Overall condition — excellent, good, fair, or needs work?",
+  hasRenovations: "Any major renovations recently (kitchen, roof, baths)?",
+  garageType: "Garage or parking — none, single, double, driveway?",
+  hasPool: "Swimming pool — yes or no?",
   chatWaterInsurance:
-    "Now a couple of pro questions that help refine things: have you ever had water infiltrations, a sewer backup, or water damage you reported to insurance? (Honest “never” is a great answer.)",
-  livingArea:
-    "Do you know the **living area** (interior sq ft or m²)? A rough ballpark is fine — lot size alone doesn’t replace it.",
-  lotSize:
-    "Rough lot size if you know it (sq ft, m², or “average for the street”). Totally OK to skip if you’re not sure.",
+    "Any water infiltration, sewer backup, or insurance claims for water damage?",
+  livingArea: "Living area in sq ft or m²? (OK to skip if unknown.)",
+  lotSize: "Rough lot size? (Optional.)",
 };
 
 const NEXT_ASK_FR: Record<string, string> = {
-  streetAddress:
-    "Quelle est l’adresse complète — numéro civique, rue et ville ou quartier? (Un code postal seul peut suffire pour l’instant.) Ça m’aide à personnaliser l’estimation.",
-  city: "Dans quelle ville ou quartier? (Si c’est déjà dans l’adresse, confirmez seulement.)",
-  propertyType:
-    "Quel type de propriété? Ex.: unifamiliale, bungalow, cottage, condo, maison de ville, duplex ou triplex.",
-  bedrooms:
-    "Combien de chambres? (Incluez une chambre au sous-sol si elle est légale / finie.)",
-  fullBathrooms:
-    "Combien de salles de bain — complètes et demi / salle d’eau? (Ex.: « 2 complètes + 1 salle d’eau ».)",
-  chatSellMotivation:
-    "Question rapide sur l’objectif — pourquoi l’estimation aujourd’hui? Vente bientôt, refinancement, ou surtout par curiosité?",
-  yearBuilt:
-    "Environ en quelle année a-t-elle été construite? Une approximation suffit — on n’est pas aux Archives nationales! 😂",
-  condition:
-    "Comment décririez l’état général — excellent, bon, correct, ou à retoucher? Rénovations récentes (cuisine, toit, fenêtres) aussi.",
-  hasRenovations:
-    "Des rénovations majeures ces dernières années — cuisine, salles de bain, sous-sol, toit, fenêtres?",
-  garageType:
-    "Stationnement : garage (aucun, simple, double, attenant)? Un entrée seulement, c’est utile aussi.",
-  hasPool: "Y a-t-il une piscine — oui ou non?",
+  streetAddress: "Quelle est l’adresse complète (rue et ville)?",
+  city: "Dans quelle ville ou quartier?",
+  propertyType: "Type de propriété (unifamiliale, condo, duplex, etc.)?",
+  bedrooms: "Combien de chambres?",
+  fullBathrooms: "Combien de salles de bain?",
+  chatSellMotivation: "Objectif — vente bientôt, refinancement ou curiosité?",
+  yearBuilt: "Année de construction (approximative)?",
+  condition: "État général — excellent, bon, correct ou à retoucher?",
+  hasRenovations: "Rénovations majeures récentes (cuisine, toit, salle de bain)?",
+  garageType: "Garage ou stationnement?",
+  hasPool: "Piscine — oui ou non?",
   chatWaterInsurance:
-    "Maintenant quelques questions « pro » pour affiner : infiltrations d’eau, refoulement d’égout ou dégât d’eau déclaré à l’assurance? (« Jamais », c’est parfait.)",
-  livingArea:
-    "Connaissez-vous la **superficie habitable** (pi² ou m²)? Une fourchette suffit — la taille du terrain ne remplace pas.",
-  lotSize:
-    "Taille approximative du terrain si vous la connaissez. OK de passer si vous n’êtes pas sûr.",
+    "Infiltrations d’eau, refoulement d’égout ou sinistre eau déclaré?",
+  livingArea: "Superficie habitable (pi² ou m²)? (OK si inconnu.)",
+  lotSize: "Taille du terrain? (Optionnel.)",
 };
 
 export type ChatIntakePhase = "welcome" | "discovery" | "pro" | "ready";
@@ -213,6 +193,22 @@ export function shouldShowIntakeDisclaimer(answers: Answers): boolean {
   return answers._chatDisclaimerShown !== "1";
 }
 
+/** User explicitly asks for the number after intake (or mid-flow). */
+export function detectExplicitEstimateRequest(
+  message: string,
+  locale: "en" | "fr"
+): boolean {
+  const t = message.toLowerCase().trim();
+  if (locale === "fr") {
+    return /\b(quelle\s+est\s+la\s+valeur|combien\s+vaut|donnez[- ]moi\s+(?:la\s+)?(?:valeur|estimation)|c['’]est\s+combien|la\s+fourchette|le\s+prix)\b/.test(
+      t
+    );
+  }
+  return /\b(what(?:'s|s|\s+is)\s+(?:the\s+)?value|give\s+me\s+(?:the\s+)?(?:value|estimate|number|ballpark)|how\s+much\s+is\s+it\s+worth|what\s+am\s+i\s+worth|the\s+estimate|market\s+value)\b/.test(
+    t
+  );
+}
+
 export function detectEstimateRefreshRequest(
   message: string,
   locale: "en" | "fr"
@@ -239,21 +235,38 @@ function intakePhase(
   return "discovery";
 }
 
+/** One LLM slot per turn; pair with heuristicSellerBundle for rich messages. */
 export function getChatExtractableSteps(already: Answers): ExtractableStep[] {
-  return STEPS.filter((s) => SLOT_SET.has(s.id) && !filled(already, s.id)).map(
-    toExtractableStep
-  );
+  const missing = missingSlotIds(already);
+  const nextId = missing[0];
+  if (!nextId) return [];
+  if (!SLOT_SET.has(nextId)) return [];
+  const step = STEPS.find((s) => s.id === nextId);
+  return step ? [toExtractableStep(step)] : [];
 }
 
-/** Detect sell / home-worth / estimate intent (or ongoing intake with slots). */
+/** Fill every still-missing slot that heuristics can read from one message. */
+export function heuristicSellerBundle(
+  message: string,
+  already: Answers
+): Answers {
+  const missing = missingSlotIds(already);
+  if (!missing.length) return {};
+  const openSteps = STEPS.filter((s) => missing.includes(s.id)).map(
+    toExtractableStep
+  );
+  return heuristicExtract(message, openSteps, already);
+}
+
+/** Detect sell / home-worth / estimate intent (not buyer — use detectChatMode for routing). */
 export function detectSellEstimateIntent(args: {
   message: string;
   history: Array<{ role: "user" | "assistant"; content: string }>;
   answers: Answers;
 }): boolean {
-  if (hasLocation(args.answers) || filled(args.answers, "bedrooms")) {
-    return true;
-  }
+  const mode = args.answers._chatMode;
+  if (mode === "buyer_property" || mode === "buyer_search") return false;
+  if (mode === "seller") return true;
   if (args.answers._chatIntake === "1") return true;
 
   const blob = [
@@ -284,8 +297,15 @@ export function detectSellEstimateIntent(args: {
   ) {
     return true;
   }
-  // Civic-looking address in this turn
-  if (looksLikeCivicAddress(args.message)) return true;
+  const buy = /\b(buy(?:ing)?|purchase|make an offer|looking to buy|afford|budget)\b/.test(
+    blob
+  );
+  if (buy) return false;
+
+  if (looksLikeCivicAddress(args.message)) {
+    if (buy) return false;
+    return true;
+  }
 
   return false;
 }
@@ -369,7 +389,9 @@ export function heuristicChatIntakeExtras(
   }
 
   if (!filled(already, "chatWaterInsurance")) {
-    if (
+    if (/^(no|non|never|aucun|jamais)\.?$/i.test(message.trim())) {
+      out.chatWaterInsurance = "No issues reported";
+    } else if (
       /\b(never|no\s+(?:water|damage|claim|infiltration|backup)|aucun|jamais|non)\b/.test(
         t
       ) &&
@@ -410,6 +432,30 @@ export function heuristicChatIntakeExtras(
     }
   }
 
+  if (!filled(already, "propertyType") && !filled(out, "propertyType")) {
+    if (/\bsingle[- ]family|unifamiliale\b/i.test(message)) {
+      out.propertyType = "Detached single-family";
+    } else if (/\bcondo\b/i.test(message)) out.propertyType = "Condo";
+    else if (/\btownhouse|maison de ville\b/i.test(message)) {
+      out.propertyType = "Townhouse";
+    }
+  }
+
+  if (!filled(already, "chatSellMotivation") && !filled(out, "chatSellMotivation")) {
+    if (/\bpotentially\s+selling|maybe\s+sell|envisage.*vendre\b/i.test(t)) {
+      out.chatSellMotivation = "Selling soon";
+    }
+  }
+
+  if (!filled(already, "condition") && !filled(out, "condition")) {
+    if (/\b(excellent|very good|good|fair|needs?\s+work)\s+condition\b/i.test(t)) {
+      const m = t.match(/\b(excellent|very good|good|fair|needs?\s+work)\b/);
+      if (m) out.condition = m[1]!.replace(/\s+/g, " ");
+    } else if (/^good\.?$/i.test(message.trim())) {
+      out.condition = "Good";
+    }
+  }
+
   return out;
 }
 
@@ -420,20 +466,65 @@ function missingSlotIds(answers: Answers): string[] {
       continue;
     }
     if (id === "city" && filled(answers, "streetAddress")) {
-      // City often embedded in address text — only ask if clearly absent
       const addr = answers.streetAddress || "";
       if (/,/.test(addr) || filled(answers, "city")) continue;
     }
     if (id === "poolType") continue;
     if (!filled(answers, id)) missing.push(id);
   }
-  // Skip garage/pool asks if condo
   if (answers.propertyType === "Condo") {
     return missing.filter(
       (id) => id !== "garageType" && id !== "hasPool" && id !== "lotSize"
     );
   }
   return missing;
+}
+
+export function looksLikeEstimateTeaseWithoutRange(text: string): boolean {
+  return /\b(get\s+back\s+to\s+you|shortly|d['’]ici\s+peu|revenir\s+vers\s+vous|provide\s+you\s+with\s+an?\s+(?:indicative\s+)?estimate)\b/i.test(
+    text
+  ) && !/\*\*\$|\$\s*[\d,]{3,}/.test(text);
+}
+
+export function buildSellerFastIntakeReply(
+  locale: "en" | "fr",
+  intake: ChatIntakeState,
+  modelRaw: string
+): string {
+  const stripIntakeEstimates =
+    !intake.readyForFinalEstimate && !intake.estimateAlreadyGiven;
+
+  const fallback = (): string => {
+    if (intake.nextAskHint) {
+      const bridge =
+        intake.phase === "welcome"
+          ? locale === "fr"
+            ? "Enchanté! 🏠 "
+            : "Happy to help! 🏠 "
+          : locale === "fr"
+            ? "Parfait — "
+            : "Perfect — ";
+      return `${bridge}${intake.nextAskHint}`;
+    }
+    return locale === "fr"
+      ? "Parfait — un détail de plus?"
+      : "Got it — one more quick detail?";
+  };
+
+  let reply = modelRaw.trim();
+  if (reply) {
+    reply = sanitizeChatReply(reply, { stripCadRanges: stripIntakeEstimates });
+    if (stripIntakeEstimates && looksLikeEstimateTeaseWithoutRange(reply)) {
+      reply = "";
+    }
+    if (stripIntakeEstimates && /\$\s*[\d,]{3,}/.test(reply)) {
+      reply = "";
+    }
+  }
+  if (!reply.trim()) {
+    reply = fallback();
+  }
+  return reply.trim();
 }
 
 function formatKnownFacts(answers: Answers, locale: "en" | "fr"): string[] {
@@ -507,18 +598,18 @@ export function buildChatIntakeState(args: {
   if (args.intakeMode) {
     lines.push(
       missingLabels.length
-        ? `Still missing (ask only ONE — use the detailed script for the first): ${missingLabels.join(", ")}`
+        ? `Still missing (ask only ONE): ${missingLabels.join(", ")}`
         : "Still missing: none critical — deliver final estimate if not yet given"
     );
     if (nextAskHint) {
       lines.push(
-        `Suggested next question (paraphrase richly; keep one question):\n${nextAskHint}`
+        `Suggested next question (friendly Eva tone, stay concise):\n${nextAskHint}`
       );
     }
     lines.push(
       args.locale === "fr"
-        ? "Ton Eva: valide en reprenant leurs mots; 1–2 emojis; une blague légère environ tous les 2–3 tours si naturel; compliment de quartier bref si adresse connue."
-        : "Eva tone: mirror their words; 1–2 emojis; a light joke about every 2–3 turns when natural; brief neighbourhood compliment when address is known."
+        ? "Voix Eva: chaleureux, humain — 2–3 phrases courtes + une question. Reprends un mot de leur message; 0–1 emoji (🏠📍). Pas de répétition des faits connus. Blague légère seulement si naturel."
+        : "Eva voice: warm, human — 2–3 short sentences + one question. Mirror a word from their message; 0–1 emoji (🏠📍). Don't repeat known facts. Light humour only when it fits."
     );
   }
 
@@ -580,30 +671,21 @@ export function buildChatSystemPromptParts(args: {
 - Les requêtes doivent inclure quartier + ville + "prix moyen" / "médiane vendue" / "unifamiliale" et l'année si pertinent.
 - S'il y a plusieurs chiffres, mène avec la meilleure moyenne/médiane de quartier; Montréal en secondaire — sans nommer de site.`;
 
-  const voiceFr = `VOIX (priorité absolue — comme un assistant immobilier chaleureux type Eva.IA):
-- Parle comme une vraie personne serviable: souriante, calme, confiante — JAMAIS robotique ni « rapport ».
-- Tours d'intake: 1) validation chaleureuse 2) petit compliment de quartier si adresse connue 3) reformule la question suggérée de façon DÉTAILLÉE (exemples OK) 4) UNE seule question principale.
-- Environ tous les 2–3 tours, une blague légère si naturel (archives, etc.) — jamais forcé.
-- Exemples: « Absolument, avec plaisir! 🏠 », « Parfait — 28 Rue de Josselin à Blainville, noté! 📍 », « Super, une unifamiliale. 👍 ».
-- Transitions: « Absolument », « Parfait », « Super », « Maintenant, la partie intéressante… ».
-- 1–2 emojis max (🏠📍👍😂). INTERDIT: titres « Estimation », listes formulaire, ton froid.
-- Messages intake: 3–6 phrases courtes — une question. Vouvoiement poli (Québec).`;
+  const voiceFr = `VOIX Eva — court mais chaleureux:
+- 2–3 phrases max + UNE question. Personne serviable, jamais formulaire ni « rapport ».
+- « Parfait — … », « Absolument! »; si adresse connue, une demi-phrase sur le quartier.
+- 0–1 emoji (🏠📍👍). INTERDIT: promettre une estimation sans fourchette **gras** ce tour.`;
 
-  const voiceEn = `VOICE (highest priority — warm Eva.IA-style real-estate chat):
-- Sound like a helpful real person: friendly, calm, confident — NEVER robotic or "report-like".
-- Intake turns: 1) warm acknowledgement mirroring their words 2) optional brief neighbourhood compliment when address/city known 3) paraphrase the Suggested next question in a friendly, DETAILED way (examples/options OK) 4) exactly ONE main question.
-- About every 2–3 intake turns, add ONE light joke or playful line when it fits (e.g. archives quip on year built) — never forced.
-- Acknowledgement examples: "Absolutely — happy to help! 🏠", "Perfect — 28 Rue de Josselin in Blainville, got it! 📍", "Great, a single-family home. 👍".
-- Natural bridges: "Absolutely", "Perfect", "Great", "Got it", "That said…", "Now for the fun part…".
-- At most 1–2 light emojis per message (🏠📍👍😂) — never spam.
-- FORBIDDEN: headings like "Preliminary Estimate", "Updated Estimate", "Answer", bullet dumps of "please provide: address, type…", cold jargon, form tone, --- dividers except when showing a $ range.
-- Intake messages can be 3–6 short sentences (Eva richness) — still one question.`;
+  const voiceEn = `Eva VOICE — short but warm:
+- 2–3 sentences max + ONE question. Helpful human, never a cold form or report.
+- "Perfect — …", "Absolutely!"; if address is known, a brief neighbourhood nod.
+- 0–1 emoji (🏠📍👍). FORBIDDEN: promising an estimate without the **bold** CAD range on this turn.`;
 
   if (locale === "fr") {
     const intakeRules = intake.intakeMode
       ? `Mode estimation / vente:
 - Suit la VOIX ci-dessus.
-- Si « Ready for FINAL… NO »: AUCUN montant $, JAMAIS de prix d'annonce. Validation + question détaillée.
+- Si « Ready for FINAL… NO »: AUCUN montant $. Accusé court + question courte.
 - Si « Ready… YES » ET « Estimate already delivered: NO »: UNE SEULE fourchette CAD courte en **gras**, ton humain, puis conclusion (pas de nouvelle question sauf offre de contacter Ashkan). PAS de prix de listing brut.
 - Si « Estimate already delivered: YES »: pas de fourchette complète sauf demande explicite de mise à jour; réponses courtes et chaleureuses.
 - Ne redemande JAMAIS un fait dans « Known facts ».
@@ -625,7 +707,7 @@ ${NO_SOURCES_FR}
 ${intakeRules}
 
 Mise en forme:
-- Messages courts (souvent 2–5 phrases). **Gras** seulement pour les montants clés.
+- Messages courts (2–3 phrases en intake). **Gras** seulement pour les montants clés.
 - Pas de tableaux. Pas de # titres. Pas de structure « Rapport ».
 
 Recherche:
@@ -635,10 +717,10 @@ ${searchRulesFr}
 - N'invente pas de prix. Réponds en français (Québec).`,
       turnHint: intake.intakeMode
         ? intake.readyForFinalEstimate && !intake.estimateAlreadyGiven
-          ? `- Livrer UNE fourchette CAD finale indicative en **gras** (faits connus). Pas de question de plus. Ne cite pas d'annonce à $X.`
+          ? `- Livrer UNE fourchette CAD finale en **gras**, ton Eva chaleureux (court contexte humain). Pas de question de plus. Ne cite pas d'annonce à $X.`
           : intake.estimateAlreadyGiven
             ? `- PAS de fourchette répétée. Accueille et réponds brièvement.`
-            : `- Mode amical: PAS de $. Question détaillée Eva + blague légère si naturel (tous les 2–3 tours).`
+            : `- Intake Eva: PAS de $. Accueil chaleureux + question suggérée, concis.`
         : `- Mode amical: bref contexte si utile + EXACTEMENT une question de clarification.
 - Pas d'essai. Si « vendre / estimer », passe en intake (une question).`,
     };
@@ -647,8 +729,8 @@ ${searchRulesFr}
   const intakeRulesEn = intake.intakeMode
     ? `Seller / estimate mode:
 - Follow VOICE above.
-- If "Ready for FINAL… NO": NO dollar amounts whatsoever, no listing prices. Warm detailed question.
-- If "Ready… YES" AND "Estimate already delivered: NO": deliver ONE final **bold** CAD ballpark, then wrap up (no extra intake question). Do not quote raw listing ask prices.
+- If "Ready for FINAL… NO": NO dollar amounts. Brief ack + short question.
+- If "Ready… YES" AND "Estimate already delivered: NO": deliver ONE final **bold** CAD ballpark in warm Eva tone (brief human wrap-up, Ashkan can refine). No extra intake question. Do not quote raw listing ask prices.
 - If "Estimate already delivered: YES": do NOT repeat the full range unless user asked to update; keep replies short and warm.
 - NEVER re-ask Known facts.
 - Softly note it's indicative; Ashkan Shamloo can refine — don't sound legalistic.`
@@ -669,7 +751,7 @@ ${NO_SOURCES_EN}
 ${intakeRulesEn}
 
 Formatting:
-- Keep replies short (often 2–5 sentences). **Bold** only for key dollar figures.
+- Keep intake replies short (2–3 sentences). **Bold** only for key dollar figures.
 - No tables. No # headings. No "report" structure.
 
 Search:
@@ -679,10 +761,10 @@ ${searchRulesEn}
 - Do not invent prices. Reply in English.`,
     turnHint: intake.intakeMode
       ? intake.readyForFinalEstimate && !intake.estimateAlreadyGiven
-        ? `- Deliver ONE final indicative **bold** CAD range from known facts. No follow-up intake question. No listing price callouts.`
+        ? `- Deliver ONE final **bold** CAD range in warm Eva tone (brief human context). No follow-up intake question. No listing price callouts.`
         : intake.estimateAlreadyGiven
           ? `- Do NOT repeat the ballpark. Warm brief reply only.`
-          : `- Friendly Eva intake: NO $. Rich suggested question; light joke every ~2–3 turns when natural.`
+          : `- Eva intake: NO $. Warm ack + suggested question, stay concise.`
       : `- Friendly mode: short context if useful + EXACTLY one clarifying question.
 - No essay. If they want to sell/estimate, switch to intake (one question).`,
   };
@@ -704,6 +786,5 @@ export function buildChatFallbackSystemPrompt(
 This turn:
 ${turnHint}
 
-Intake state:
 ${intake.stateBlock}`;
 }

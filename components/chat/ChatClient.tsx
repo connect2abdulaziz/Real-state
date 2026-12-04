@@ -16,11 +16,20 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { ChatRichText } from "@/components/chat/ChatRichText";
+import { chatModeDisplayLabel } from "@/lib/rag/chat-phase4";
 
 const SESSION_KEY = "estate-valora-chat-session";
 const HERO_SRC = "/images/chat-hero-dusk.jpg";
 
-const STARTER_ICONS: LucideIcon[] = [Home, CalendarDays, TrendingUp, Wallet];
+const SELL_STARTER_ICONS: LucideIcon[] = [Home, CalendarDays];
+const BUY_STARTER_ICONS: LucideIcon[] = [Wallet, TrendingUp];
+
+function normalizeFlowMode(mode: string | undefined): string | null {
+  if (!mode) return null;
+  if (mode === "estimate" || mode === "intake") return "seller";
+  if (mode === "market") return null;
+  return mode;
+}
 
 type ChatMessage = {
   id: string;
@@ -126,6 +135,7 @@ export function ChatClient({
   const [sending, setSending] = useState(false);
   const [amending, setAmending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [flowMode, setFlowMode] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sessionIdRef = useRef<string | null>(null);
   const requestIdRef = useRef<string | null>(null);
@@ -154,11 +164,15 @@ export function ChatClient({
           disclaimer: "Aperçus IA seulement. Pas une évaluation certifiée.",
           composingHint:
             "Vous pouvez continuer à écrire — Envoyer ajoute à votre dernier message.",
-          starters: [
+          sellingHeading: "Vente",
+          buyingHeading: "Achat",
+          sellingStarters: [
             "Quelle est la valeur de ma propriété aujourd’hui?",
             "Est-ce le bon moment pour vendre ma propriété?",
-            "Comment évolue le marché immobilier dans mon quartier?",
+          ],
+          buyingStarters: [
             "Quel type de propriété puis-je acheter avec mon budget?",
+            "Je cherche une maison à Montréal — pouvez-vous m’aider à cibler des quartiers?",
           ],
         }
       : {
@@ -181,13 +195,19 @@ export function ChatClient({
           disclaimer: "AI insights only. Not a certified appraisal.",
           composingHint:
             "You can keep typing — Send adds to your last message.",
-          starters: [
+          sellingHeading: "Selling",
+          buyingHeading: "Buying",
+          sellingStarters: [
             "What is my property worth in today’s market?",
             "Is now a good time to sell my property?",
-            "How has the real estate market changed in my neighbourhood?",
+          ],
+          buyingStarters: [
             "What can I afford with my home-buying budget?",
+            "I’m looking to buy in Montreal — can you help me narrow down neighbourhoods?",
           ],
         };
+
+  const modeLabel = chatModeDisplayLabel(flowMode, locale);
 
   useEffect(() => {
     try {
@@ -242,7 +262,12 @@ export function ChatClient({
             });
           }
         }
-        if (restored.length) setMessages(restored);
+        if (typeof data.chatMode === "string" && data.chatMode) {
+          setFlowMode(normalizeFlowMode(data.chatMode) ?? data.chatMode);
+        }
+        if (restored.length) {
+          setMessages((prev) => (prev.length === 0 ? restored : prev));
+        }
       } catch {
         /* ignore restore errors */
       }
@@ -272,6 +297,12 @@ export function ChatClient({
     setError(null);
     setSending(false);
     setAmending(false);
+    setFlowMode(null);
+  }
+
+  function noteChatMode(mode: string | undefined) {
+    const normalized = normalizeFlowMode(mode);
+    if (normalized) setFlowMode(normalized);
   }
 
   async function postChat(args: {
@@ -286,6 +317,7 @@ export function ChatClient({
     superseded?: boolean;
     error?: string;
     streamed?: boolean;
+    chatMode?: string;
   }> {
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -314,6 +346,7 @@ export function ChatClient({
         at: data.at,
         superseded: Boolean(data.superseded),
         streamed: false,
+        chatMode: data.chatMode as string | undefined,
       };
     }
 
@@ -329,6 +362,7 @@ export function ChatClient({
     let sessionOut: string | undefined;
     let at: string | undefined;
     let superseded = false;
+    let chatMode: string | undefined;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -350,6 +384,8 @@ export function ChatClient({
           sessionId?: string;
           at?: string;
           error?: string;
+          mode?: string;
+          chatMode?: string;
         };
         try {
           event = JSON.parse(raw);
@@ -358,6 +394,7 @@ export function ChatClient({
         }
         if (event.type === "meta" && event.sessionId) {
           sessionOut = event.sessionId;
+          if (event.mode) chatMode = event.mode;
         } else if (event.type === "token" && event.text) {
           reply += event.text;
           args.onToken?.(event.text);
@@ -365,6 +402,7 @@ export function ChatClient({
           reply = event.reply || reply;
           sessionOut = event.sessionId || sessionOut;
           at = event.at;
+          if (event.chatMode) chatMode = event.chatMode;
         } else if (event.type === "superseded") {
           superseded = true;
           sessionOut = event.sessionId || sessionOut;
@@ -381,6 +419,7 @@ export function ChatClient({
       at,
       superseded,
       streamed: true,
+      chatMode,
     };
   }
 
@@ -456,6 +495,7 @@ export function ChatClient({
             /* */
           }
         }
+        noteChatMode(data.chatMode);
         if (data.reply) {
           if (startedStream) {
             setMessages((m) =>
@@ -559,6 +599,7 @@ export function ChatClient({
           /* */
         }
       }
+      noteChatMode(data.chatMode);
       if (data.reply) {
         if (startedStream) {
           setMessages((m) =>
@@ -569,15 +610,15 @@ export function ChatClient({
             )
           );
         } else {
-          setMessages((m) => [
-            ...m,
-            {
+      setMessages((m) => [
+        ...m,
+        {
               id: assistantId,
-              role: "assistant",
+          role: "assistant",
               text: data.reply!,
-              at: data.at || new Date().toISOString(),
-            },
-          ]);
+          at: data.at || new Date().toISOString(),
+        },
+      ]);
         }
       }
       pendingUserIdRef.current = null;
@@ -625,13 +666,13 @@ export function ChatClient({
           />
           <div
             className="absolute inset-0"
-            style={{
-              background: `
+        style={{
+          background: `
                 linear-gradient(90deg, rgba(7,8,10,0.55) 0%, rgba(7,8,10,0.25) 45%, rgba(7,8,10,0.65) 100%),
                 linear-gradient(180deg, rgba(7,8,10,0.55) 0%, transparent 35%, rgba(7,8,10,0.75) 100%)
-              `,
-            }}
-          />
+          `,
+        }}
+      />
 
           <div className="relative z-10 flex flex-col h-full px-8 xl:px-12 py-8 xl:py-10">
             <Link
@@ -686,58 +727,64 @@ export function ChatClient({
                 className="flex items-center gap-2 sm:gap-2.5 min-w-0 cursor-pointer hover:opacity-90 transition-opacity"
               >
                 <GoldStar className="w-8 h-8 sm:w-9 sm:h-9" />
-                <div className="min-w-0">
+              <div className="min-w-0">
                   <p className="text-[14px] sm:text-[15px] font-semibold text-white truncate leading-tight">
                     {copy.brand}
-                  </p>
-                  <p className="text-[10px] sm:text-[12px] text-white/50 truncate">
-                    {copy.chatSubtitle}
-                  </p>
-                </div>
+                </p>
+                  {modeLabel ? (
+                    <p className="text-[10px] sm:text-[12px] text-[#d7a866]/90 truncate">
+                      {modeLabel}
+                    </p>
+                  ) : (
+                    <p className="text-[10px] sm:text-[12px] text-white/50 truncate">
+                      {copy.chatSubtitle}
+                    </p>
+                  )}
+              </div>
               </Link>
 
               <div className="flex items-center gap-1 sm:gap-2 shrink-0">
                 <div className="flex items-center rounded-full border border-white/10 bg-white/[0.03] p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setLocale("en")}
+              <button
+                type="button"
+                onClick={() => setLocale("en")}
                     className={`cursor-pointer px-2 sm:px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
-                      locale === "en"
+                  locale === "en"
                         ? "bg-[#d7a866]/20 text-[#e8d5a3]"
                         : "text-white/45 hover:text-white/70"
-                    }`}
-                  >
-                    EN
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setLocale("fr")}
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => setLocale("fr")}
                     className={`cursor-pointer px-2 sm:px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
-                      locale === "fr"
+                  locale === "fr"
                         ? "bg-[#d7a866]/20 text-[#e8d5a3]"
                         : "text-white/45 hover:text-white/70"
-                    }`}
-                  >
-                    FR
-                  </button>
+                }`}
+              >
+                FR
+              </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={resetChat}
+              <button
+                type="button"
+                onClick={resetChat}
                   className="cursor-pointer inline-flex items-center gap-1 text-[12px] text-white/55 hover:text-white/85 px-1.5 sm:px-2 py-1.5 rounded-full border border-transparent hover:border-white/10 transition-colors"
-                >
+              >
                   <Plus size={14} />
                   <span className="hidden sm:inline">{copy.newChat}</span>
-                </button>
+              </button>
               </div>
-            </div>
+          </div>
 
             {/* Thread */}
-            <div
-              ref={scrollRef}
+          <div
+            ref={scrollRef}
               className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-3 sm:py-5 space-y-3"
-            >
-              {messages.length === 0 && (
+          >
+            {messages.length === 0 && (
                 <div className="relative h-full min-h-0 flex flex-col items-center justify-start sm:justify-center px-1 sm:px-5 pt-3 pb-4 sm:py-8">
                   <div
                     className="pointer-events-none absolute inset-0"
@@ -764,8 +811,8 @@ export function ChatClient({
                       {copy.emptyTitle}
                     </h2>
                     <p className="mt-1.5 sm:mt-2.5 text-[12px] sm:text-[14px] text-white/45 text-center leading-relaxed max-w-[22rem] px-1">
-                      {copy.empty}
-                    </p>
+                  {copy.empty}
+                </p>
 
                     <div className="mt-3 sm:mt-6 w-full rounded-xl sm:rounded-2xl border border-white/10 bg-[#1a1c1f] px-3 sm:px-4 py-2.5 sm:py-3.5 text-[12px] sm:text-[14px] text-white/80 text-center leading-snug shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
                       {copy.inviteBubble}
@@ -779,49 +826,71 @@ export function ChatClient({
                       <span className="h-px flex-1 bg-[#c5a368]/45" />
                     </div>
 
-                    <div className="w-full flex flex-col gap-1.5 sm:gap-2.5">
-                      {copy.starters.map((starter, i) => {
-                        const Icon = STARTER_ICONS[i] || Home;
-                        return (
-                          <button
-                            key={starter}
-                            type="button"
-                            disabled={sending}
-                            onClick={() => void sendMessage(starter)}
-                            className="group grid w-full cursor-pointer grid-cols-[2.25rem_1px_minmax(0,1fr)_2rem] sm:grid-cols-[2.75rem_1px_minmax(0,1fr)_2.5rem] items-center min-h-[2.75rem] sm:min-h-[3.25rem] rounded-full border border-white/12 bg-transparent hover:border-[#c5a368]/65 hover:bg-white/[0.03] transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:border-[#c5a368] focus-visible:ring-1 focus-visible:ring-[#c5a368]/35"
-                          >
-                            <span className="flex h-full items-center justify-center text-[#c5a368]">
-                              <Icon
-                                className="block h-4 w-4 sm:h-[18px] sm:w-[18px] shrink-0"
-                                strokeWidth={1.75}
-                                aria-hidden
-                              />
-                            </span>
-                            <span
-                              className="h-4 sm:h-5 w-px justify-self-center bg-white/18"
-                              aria-hidden
-                            />
-                            <span className="min-w-0 py-2.5 sm:py-3.5 pl-2.5 sm:pl-3.5 pr-1.5 sm:pr-2 text-left text-[12px] sm:text-[14px] leading-[1.3] text-white/90">
-                              {starter}
-                            </span>
-                            <span className="flex h-full items-center justify-center text-[#c5a368] transition-transform duration-200 group-hover:translate-x-0.5">
-                              <ArrowRight
-                                className="block h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0"
-                                strokeWidth={1.75}
-                                aria-hidden
-                              />
-                            </span>
-                          </button>
-                        );
-                      })}
+                    <div className="w-full flex flex-col gap-4 sm:gap-5">
+                      {(
+                        [
+                          {
+                            heading: copy.sellingHeading,
+                            prompts: copy.sellingStarters,
+                            icons: SELL_STARTER_ICONS,
+                          },
+                          {
+                            heading: copy.buyingHeading,
+                            prompts: copy.buyingStarters,
+                            icons: BUY_STARTER_ICONS,
+                          },
+                        ] as const
+                      ).map((section) => (
+                        <div key={section.heading} className="w-full">
+                          <p className="mb-1.5 sm:mb-2 text-[10px] sm:text-[11px] font-medium uppercase tracking-wide text-white/35 text-left px-1">
+                            {section.heading}
+                          </p>
+                          <div className="flex flex-col gap-1.5 sm:gap-2.5">
+                            {section.prompts.map((starter, i) => {
+                              const Icon = section.icons[i] || Home;
+                              return (
+                                <button
+                                  key={starter}
+                                  type="button"
+                                  disabled={sending}
+                                  onClick={() => void sendMessage(starter)}
+                                  className="group grid w-full cursor-pointer grid-cols-[2.25rem_1px_minmax(0,1fr)_2rem] sm:grid-cols-[2.75rem_1px_minmax(0,1fr)_2.5rem] items-center min-h-[2.75rem] sm:min-h-[3.25rem] rounded-full border border-white/12 bg-transparent hover:border-[#c5a368]/65 hover:bg-white/[0.03] transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:border-[#c5a368] focus-visible:ring-1 focus-visible:ring-[#c5a368]/35"
+                                >
+                                  <span className="flex h-full items-center justify-center text-[#c5a368]">
+                                    <Icon
+                                      className="block h-4 w-4 sm:h-[18px] sm:w-[18px] shrink-0"
+                                      strokeWidth={1.75}
+                                      aria-hidden
+                                    />
+                                  </span>
+                                  <span
+                                    className="h-4 sm:h-5 w-px justify-self-center bg-white/18"
+                                    aria-hidden
+                                  />
+                                  <span className="min-w-0 py-2.5 sm:py-3.5 pl-2.5 sm:pl-3.5 pr-1.5 sm:pr-2 text-left text-[12px] sm:text-[14px] leading-[1.3] text-white/90">
+                                    {starter}
+                                  </span>
+                                  <span className="flex h-full items-center justify-center text-[#c5a368] transition-transform duration-200 group-hover:translate-x-0.5">
+                                    <ArrowRight
+                                      className="block h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0"
+                                      strokeWidth={1.75}
+                                      aria-hidden
+                                    />
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
-                </div>
-              )}
+              </div>
+            )}
 
-              {messages.map((m) => (
-                <div
-                  key={m.id}
+            {messages.map((m) => (
+              <div
+                key={m.id}
                   className={`flex gap-2.5 ${
                     m.role === "user"
                       ? "justify-end items-end"
@@ -843,22 +912,22 @@ export function ChatClient({
                     ) : (
                       m.text
                     )}
-                  </div>
                 </div>
-              ))}
+              </div>
+            ))}
 
-              {sending && (
+            {sending && (
                 <ThinkingBubble locale={locale} amending={amending} />
-              )}
+            )}
 
-              {error && (
+            {error && (
                 <p className="text-[12px] text-[#e8a87c] break-words">{error}</p>
-              )}
-            </div>
+            )}
+          </div>
 
             {/* Composer */}
-            <form
-              onSubmit={onSubmit}
+          <form
+            onSubmit={onSubmit}
               className="border-t border-white/[0.07] p-2.5 sm:p-4 shrink-0 bg-[#0e1116]/80"
             >
               {sending ? (
@@ -872,34 +941,34 @@ export function ChatClient({
               ) : null}
               <div className="flex items-end gap-2 max-w-3xl mx-auto">
                 <div className="flex-1 min-w-0 flex items-end rounded-xl sm:rounded-2xl border border-white/12 bg-white/[0.04] focus-within:border-[#d7a866]/55 transition-colors">
-                  <textarea
+              <textarea
                     ref={inputRef}
                     rows={1}
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        void onSubmit(e as unknown as FormEvent);
-                      }
-                    }}
-                    placeholder={copy.placeholder}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void onSubmit(e as unknown as FormEvent);
+                  }
+                }}
+                placeholder={copy.placeholder}
                     className="flex-1 min-w-0 resize-none bg-transparent px-3 sm:px-4 py-2.5 sm:py-3 text-[13px] sm:text-[14px] text-white outline-none placeholder:text-white/35 max-h-28 sm:max-h-32"
-                  />
+              />
                 </div>
-                <button
-                  type="submit"
+              <button
+                type="submit"
                   disabled={!input.trim()}
                   aria-label={sending ? "Add" : "Send"}
                   className="cursor-pointer shrink-0 w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[linear-gradient(145deg,#e4cfa0,#c9a35e)] text-[#1a1510] flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-105 transition shadow-[0_8px_20px_rgba(201,163,94,0.25)]"
-                >
+              >
                   <ArrowUp size={17} strokeWidth={2.5} />
-                </button>
-              </div>
+              </button>
+            </div>
               <p className="text-[9px] sm:text-[10px] text-white/35 text-center mt-1.5 sm:mt-2.5">
-                {copy.disclaimer}
-              </p>
-            </form>
+              {copy.disclaimer}
+            </p>
+          </form>
           </div>
         </div>
       </div>
